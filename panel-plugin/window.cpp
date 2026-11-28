@@ -156,6 +156,7 @@ WhiskerMenu::Window::Window(Plugin* plugin) :
 	m_scroll_letter(0),
 	m_slide_timer(0),
 	m_slide_start(0),
+	m_slide_visible_height(G_MAXINT),
 	m_sidebar_size_group(nullptr),
 	m_geometry{0,0,1,1},
 	m_layout_ltr(true),
@@ -199,8 +200,10 @@ WhiskerMenu::Window::Window(Plugin* plugin) :
 		gtk_layer_set_anchor(m_window, GTK_LAYER_SHELL_EDGE_LEFT, true);
 		gtk_layer_set_anchor(m_window, GTK_LAYER_SHELL_EDGE_RIGHT, false);
 
-		// Grab keyboard focus when shown
-		gtk_layer_set_keyboard_mode(m_window, GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND);
+		// Grab keyboard focus when shown. On-demand only focuses the surface
+		// after a click, so typing would not reach the menu until the user
+		// clicked it; exclusive focus is what a menu needs.
+		gtk_layer_set_keyboard_mode(m_window, GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
 
 		// Position menu above other windows
 		gtk_layer_set_layer(m_window, GTK_LAYER_SHELL_LAYER_OVERLAY);
@@ -1203,6 +1206,9 @@ void WhiskerMenu::Window::stop_slide_animation()
 		whiskermenu_slide_box_set_height(WHISKERMENU_SLIDE_BOX(m_slide_container), G_MAXINT);
 	}
 
+	m_slide_visible_height = G_MAXINT;
+	gtk_widget_queue_draw(GTK_WIDGET(m_window));
+
 	GdkWindow* window = gtk_widget_get_window(GTK_WIDGET(m_window));
 	if (!window)
 	{
@@ -1229,13 +1235,6 @@ void WhiskerMenu::Window::apply_slide_height(double elapsed)
 		return;
 	}
 
-#ifdef GDK_WINDOWING_X11
-	if (!GDK_IS_X11_WINDOW(window))
-	{
-		return;
-	}
-#endif
-
 	const int full_width = gdk_window_get_width(window);
 	const int full_height = gdk_window_get_height(window);
 	if (full_width <= 0 || full_height <= 0)
@@ -1246,33 +1245,44 @@ void WhiskerMenu::Window::apply_slide_height(double elapsed)
 	// height(t) = full_height * (1 - 0.16247 * 0.0000000771311^t),
 	// for t in [0, 0.999537].
 	static constexpr double duration = 0.999537;
-	if (elapsed >= duration)
-	{
-		if (m_slide_container)
-		{
-			whiskermenu_slide_box_set_height(WHISKERMENU_SLIDE_BOX(m_slide_container), full_height);
-		}
-		gdk_window_shape_combine_region(window, nullptr, 0, 0);
-	}
-	else
+	int visible_height = full_height;
+	if (elapsed < duration)
 	{
 		const double fraction = 1.0 - 0.16247 * std::pow(0.0000000771311, elapsed);
-		int visible_height = static_cast<int>(full_height * fraction + 0.5);
+		visible_height = static_cast<int>(full_height * fraction + 0.5);
 		visible_height = CLAMP(visible_height, 0, full_height);
-
-		// Keep the bottom edge fixed and grow upward. The content is laid out
-		// at the same height, so rows and panels reflow as the menu opens.
-		if (m_slide_container)
-		{
-			whiskermenu_slide_box_set_height(WHISKERMENU_SLIDE_BOX(m_slide_container), visible_height);
-		}
-		cairo_rectangle_int_t rectangle = { 0, full_height - visible_height, full_width, visible_height };
-		cairo_region_t* region = cairo_region_create_rectangle(&rectangle);
-		gdk_window_shape_combine_region(window, region, 0, 0);
-		cairo_region_destroy(region);
 	}
 
-	gtk_widget_queue_draw(GTK_WIDGET(m_window));
+	// Keep the bottom edge fixed and grow upward. The content is laid out at
+	// the same height, so rows and panels reflow as the menu opens.
+	if (m_slide_container)
+	{
+		whiskermenu_slide_box_set_height(WHISKERMENU_SLIDE_BOX(m_slide_container), visible_height);
+	}
+
+#ifdef GDK_WINDOWING_X11
+	if (GDK_IS_X11_WINDOW(window))
+	{
+		if (visible_height < full_height)
+		{
+			cairo_rectangle_int_t rectangle = { 0, full_height - visible_height, full_width, visible_height };
+			cairo_region_t* region = cairo_region_create_rectangle(&rectangle);
+			gdk_window_shape_combine_region(window, region, 0, 0);
+			cairo_region_destroy(region);
+		}
+		else
+		{
+			gdk_window_shape_combine_region(window, nullptr, 0, 0);
+		}
+	}
+	else
+#endif
+	{
+		// Wayland has no shape masks; on_draw_event() clips the drawing to the
+		// visible slice instead, and the rest of the surface stays transparent.
+		m_slide_visible_height = visible_height;
+		gtk_widget_queue_draw(GTK_WIDGET(m_window));
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -1526,25 +1536,7 @@ void WhiskerMenu::Window::show(const Position position)
 	g_idle_add(
 		+[](gpointer data) -> gboolean
 		{
-			Window* self = static_cast<Window*>(data);
-			GtkWidget* list = GTK_WIDGET(self->m_apps_list);
-			gtk_widget_grab_focus(list);
-
-			// Select and focus the first activatable row so Enter opens it.
-			GList* children = gtk_container_get_children(GTK_CONTAINER(self->m_apps_list));
-			for (GList* iter = children; iter; iter = iter->next)
-			{
-				GtkWidget* row = GTK_WIDGET(iter->data);
-				if (GTK_IS_LIST_BOX_ROW(row)
-						&& gtk_list_box_row_get_activatable(GTK_LIST_BOX_ROW(row)))
-				{
-					gtk_list_box_select_row(GTK_LIST_BOX(self->m_apps_list),
-							GTK_LIST_BOX_ROW(row));
-					gtk_widget_grab_focus(row);
-					break;
-				}
-			}
-			g_list_free(children);
+			static_cast<Window*>(data)->focus_apps_list();
 			return G_SOURCE_REMOVE;
 		},
 		this);
@@ -1799,6 +1791,37 @@ gboolean WhiskerMenu::Window::on_key_press_event_after(GtkWidget*, GdkEventKey*)
 
 //-----------------------------------------------------------------------------
 
+void WhiskerMenu::Window::focus_apps_list()
+{
+	GtkWidget* list = GTK_WIDGET(m_apps_list);
+	if (!list || !gtk_widget_get_visible(list))
+	{
+		return;
+	}
+
+	// Make sure the window itself holds keyboard focus before grabbing it.
+	gtk_window_present(m_window);
+	gtk_widget_grab_focus(list);
+
+	// Select and focus the first activatable row so Enter opens it.
+	GList* children = gtk_container_get_children(GTK_CONTAINER(m_apps_list));
+	for (GList* iter = children; iter; iter = iter->next)
+	{
+		GtkWidget* row = GTK_WIDGET(iter->data);
+		if (GTK_IS_LIST_BOX_ROW(row)
+				&& gtk_list_box_row_get_activatable(GTK_LIST_BOX_ROW(row)))
+		{
+			gtk_list_box_select_row(GTK_LIST_BOX(m_apps_list),
+					GTK_LIST_BOX_ROW(row));
+			gtk_widget_grab_focus(row);
+			break;
+		}
+	}
+	g_list_free(children);
+}
+
+//-----------------------------------------------------------------------------
+
 gboolean WhiskerMenu::Window::on_map_event()
 {
 	gtk_window_set_keep_above(m_window, true);
@@ -1842,6 +1865,25 @@ gboolean WhiskerMenu::Window::on_draw_event(GtkWidget* widget, cairo_t* cr)
 	if (!gtk_widget_get_realized(widget))
 	{
 		gtk_widget_realize(widget);
+	}
+
+	const int width = gtk_widget_get_allocated_width(widget);
+	const int height = gtk_widget_get_allocated_height(widget);
+
+	// Clear the whole surface to transparent so the part of the window that is
+	// still hidden during the opening animation stays invisible on backends
+	// without shape masks (Wayland).
+	cairo_save(cr);
+	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+	cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.0);
+	cairo_paint(cr);
+	cairo_restore(cr);
+
+	// Only the bottom slice is visible while the menu slides open.
+	if (m_slide_visible_height < height)
+	{
+		cairo_rectangle(cr, 0, height - m_slide_visible_height, width, m_slide_visible_height);
+		cairo_clip(cr);
 	}
 
 	GdkScreen* screen = gtk_widget_get_screen(widget);

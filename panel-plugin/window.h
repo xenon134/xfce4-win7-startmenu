@@ -111,6 +111,7 @@ private:
 	void add_strip_button(GtkWidget* button);
 	gboolean on_key_press_event(GtkWidget* widget, GdkEventKey* key_event);
 	gboolean on_key_press_event_after(GtkWidget* widget, GdkEventKey* key_event);
+	void focus_apps_list();
 	gboolean on_map_event();
 	void on_state_flags_changed(GtkWidget* widget);
 	void on_screen_changed(GtkWidget* widget);
@@ -168,6 +169,7 @@ private:
 	gunichar m_scroll_letter;
 	guint m_slide_timer;
 	gint64 m_slide_start;
+	int m_slide_visible_height;
 
 	SearchPage* m_search_results;
 	FavoritesPage* m_favorites;

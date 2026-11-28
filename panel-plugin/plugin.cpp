@@ -31,6 +31,10 @@
 #include <glib/gstdio.h>
 #include <libxfce4ui/libxfce4ui.h>
 
+#ifdef HAVE_GTK_LAYER_SHELL
+#include <gtk-layer-shell.h>
+#endif
+
 using namespace WhiskerMenu;
 
 //-----------------------------------------------------------------------------
@@ -242,6 +246,104 @@ std::string Plugin::get_button_title_default()
 void Plugin::get_menu_position(int* x, int* y) const
 {
 	xfce_panel_plugin_position_widget(m_plugin, m_window->get_widget(), m_button, x, y);
+
+#ifdef HAVE_GTK_LAYER_SHELL
+	// xfce_panel_plugin_position_widget() only takes the left and top layer
+	// margins into account. Panels anchored to the bottom or right edge (the
+	// common case on Wayland) therefore report (0,0), so compute the position
+	// from the panel's layer surface ourselves.
+	GtkWidget* panel = gtk_widget_get_toplevel(m_button);
+	if (GTK_IS_WINDOW(panel) && gtk_layer_is_layer_window(GTK_WINDOW(panel)))
+	{
+		GdkWindow* panel_gdk_window = gtk_widget_get_window(panel);
+		GdkMonitor* monitor = gdk_display_get_monitor_at_window(
+				gdk_window_get_display(panel_gdk_window), panel_gdk_window);
+		GdkRectangle monitor_geometry;
+		gdk_monitor_get_geometry(monitor, &monitor_geometry);
+
+		GtkWindow* panel_window = GTK_WINDOW(panel);
+		const int panel_width = gtk_widget_get_allocated_width(panel);
+		const int panel_height = gtk_widget_get_allocated_height(panel);
+
+		int panel_x = monitor_geometry.x
+				+ gtk_layer_get_margin(panel_window, GTK_LAYER_SHELL_EDGE_LEFT);
+		if (gtk_layer_get_anchor(panel_window, GTK_LAYER_SHELL_EDGE_RIGHT)
+				&& !gtk_layer_get_anchor(panel_window, GTK_LAYER_SHELL_EDGE_LEFT))
+		{
+			panel_x = monitor_geometry.x + monitor_geometry.width
+					- gtk_layer_get_margin(panel_window, GTK_LAYER_SHELL_EDGE_RIGHT)
+					- panel_width;
+		}
+
+		int panel_y = monitor_geometry.y
+				+ gtk_layer_get_margin(panel_window, GTK_LAYER_SHELL_EDGE_TOP);
+		if (gtk_layer_get_anchor(panel_window, GTK_LAYER_SHELL_EDGE_BOTTOM)
+				&& !gtk_layer_get_anchor(panel_window, GTK_LAYER_SHELL_EDGE_TOP))
+		{
+			panel_y = monitor_geometry.y + monitor_geometry.height
+					- gtk_layer_get_margin(panel_window, GTK_LAYER_SHELL_EDGE_BOTTOM)
+					- panel_height;
+		}
+
+		int button_x = 0;
+		int button_y = 0;
+		gtk_widget_translate_coordinates(m_button, panel, 0, 0, &button_x, &button_y);
+
+		GtkRequisition requisition;
+		gtk_widget_get_preferred_size(m_window->get_widget(), nullptr, &requisition);
+
+		int menu_x = panel_x + button_x;
+		int menu_y = panel_y + button_y;
+
+		switch (xfce_panel_plugin_arrow_type(m_plugin))
+		{
+		case GTK_ARROW_UP:
+			menu_y -= requisition.height + 8;
+			menu_x -= 8;
+			break;
+
+		case GTK_ARROW_DOWN:
+			menu_y += gtk_widget_get_allocated_height(m_button) + 8;
+			menu_x -= 8;
+			break;
+
+		case GTK_ARROW_LEFT:
+			menu_x -= requisition.width + 8;
+			menu_y -= 8;
+			break;
+
+		case GTK_ARROW_RIGHT:
+			menu_x += gtk_widget_get_allocated_width(m_button) + 8;
+			menu_y -= 8;
+			break;
+
+		default: // GTK_ARROW_NONE
+			menu_x += gtk_widget_get_allocated_width(m_button);
+			break;
+		}
+
+		menu_x = CLAMP(menu_x, monitor_geometry.x,
+				monitor_geometry.x + monitor_geometry.width - requisition.width);
+		menu_y = CLAMP(menu_y, monitor_geometry.y,
+				monitor_geometry.y + monitor_geometry.height - requisition.height);
+
+		// On Wayland the plugin lives in a wrapper window that is inset from the
+		// panel by the item padding plus the panel border. When the menu lands
+		// within that inset of a monitor edge, snap it flush so it lines up with
+		// the panel corner instead of leaving a sliver of background.
+		if (menu_x - monitor_geometry.x < 8)
+		{
+			menu_x = monitor_geometry.x;
+		}
+		else if (monitor_geometry.x + monitor_geometry.width - menu_x - requisition.width < 8)
+		{
+			menu_x = monitor_geometry.x + monitor_geometry.width - requisition.width;
+		}
+
+		*x = menu_x;
+		*y = menu_y;
+	}
+#endif
 }
 
 //-----------------------------------------------------------------------------
