@@ -34,8 +34,26 @@ if ! podman image exists "$IMAGE"; then
 fi
 
 mkdir -p "$HERE/out"
-podman run --rm --userns=keep-id --network=host \
-    -v "$HERE:/src" -w /src \
+
+# The build image has no git, so vcs_tag() would fail to stamp the revision.
+# Provide a tiny stub that reports the host's current revision instead.
+REVISION="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo UNKNOWN)"
+GIT_STUB="$TMPDIR/git-stub"
+mkdir -p "$GIT_STUB"
+printf '#!/bin/sh\necho %s\n' "$REVISION" > "$GIT_STUB/git"
+chmod +x "$GIT_STUB/git"
+
+# Rootless podman here has no pasta for the default network namespace and no
+# working systemd cgroup delegation, so fall back to a network-less container.
+PODMAN_ARGS=(--rm --userns=keep-id -v "$HERE:/src" -v "$GIT_STUB:/git-stub:ro" -w /src)
+if command -v pasta >/dev/null 2>&1; then
+    PODMAN_ARGS+=(--network=host)
+else
+    PODMAN_ARGS+=(--network=none --cgroup-manager=cgroupfs)
+fi
+
+podman run "${PODMAN_ARGS[@]}" \
+    -e PATH="/git-stub:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     "$IMAGE" \
     bash -euc '
         if [ ! -d build ]; then
